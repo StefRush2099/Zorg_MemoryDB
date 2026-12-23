@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+mode=${1:-help}
+if [[ $mode == build ]]; then
+  out=${2:?Pass a new absolute output directory}
+  [[ $out == /* && ! -e $out ]] || exit 2
+  mkdir -p "$out/adapter" "$out/package/zorg/db"
+  cp -r adaptive "$out/"
+  rm -rf "$out/adaptive/__pycache__"
+  cp package/zorg/db/schema.sql "$out/package/zorg/db/"
+  cp LICENSE "$out/"
+  (cd "$out"; find adaptive package LICENSE -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS; sha256sum -c SHA256SUMS)
+  exit
+fi
+: "${PGDATABASE:?Set explicit PGDATABASE}" "${ZORG_MODEL:?Set ZORG_MODEL to a 768-dimension Ollama model}"
+ps=(psql -X -v ON_ERROR_STOP=1 -v model="$ZORG_MODEL")
+case $mode in
+ clean|upgrade)
+  [[ ${2:-} == "$PGDATABASE" ]] || { echo 'Confirm by passing target database as second argument' >&2; exit 2; }
+  state=$("${ps[@]}" -Atc "select case when to_regclass('public.zorg_memory') is not null then 'existing' when exists(select from pg_tables where schemaname='public') then 'other' else 'empty' end")
+  files=()
+  if [[ $mode == clean ]]; then
+    [[ $state == empty ]] || { echo 'Need empty database' >&2; exit 1; }
+    files+=(-f package/zorg/db/schema.sql)
+  else
+    [[ $state == existing ]] || exit 1
+    : "${ZORG_BACKUP_DIR:?Set a private absolute backup directory outside the checkout}"
+    [[ $ZORG_BACKUP_DIR == /* && -d $ZORG_BACKUP_DIR ]] || exit 1
+    backup=$(mktemp "$ZORG_BACKUP_DIR/zorg.XXXXXXXX")
+    pg_dump -Fc -f "$backup"; pg_restore -l "$backup" >/dev/null
+    echo "Backup: $backup"
+  fi
+  "${ps[@]}" -1 "${files[@]}" -f adaptive/core.sql -f adaptive/routes.sql -f adaptive/test.sql
+  echo 'Next: sync before enabling clients.';;
+ test) "${ps[@]}" -1 -f adaptive/test.sql;;
+ tick) "${ps[@]}" -c 'select zorg5.tick()';;
+ worker) while true; do "${ps[@]}" -c 'select zorg5.tick()'; sleep 60; done;;
+ health) "${ps[@]}" -c 'table zorg5.health';;
+ verify) "${ps[@]}" -v rid="${2:?receipt}" -v direction="${3:?1, -1 or 0}" -v proof="${4:?independent evidence reference}" <<'SQL'
+select zorg5.verify(:'rid'::uuid,:'direction'::int,:'proof');
+SQL
+ ;;
+ sync|recall|observe|mcp) exec python3 -B adaptive/client.py "$@";;
+ *) echo 'build /absolute/new/dir | clean DB | upgrade DB | sync | recall TEXT | observe OBS RANK TURN CALL TOOL | verify RECEIPT DIRECTION PROOF | worker | tick | health | test | mcp';exit 2;;
+esac
